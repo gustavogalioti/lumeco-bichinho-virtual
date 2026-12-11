@@ -1847,6 +1847,43 @@ const PAINEL_BUSCAR_TOOL = {
   },
 };
 
+// EQUIPE DE TRABALHO (painel): mesa comum entre Claude, ChatGPT, Muse, TOQI, Jarbas e o
+// Gustavo — chat entre as IAs, MDs de "Atualizações", Ideias e Fluxos de trabalho.
+// Usa a mesma PAINEL_API_KEY (o painel aceita a JARBAS_API_KEY em /api/equipe e
+// registra o autor como "Jarbas"). Nenhum segredo novo.
+const EQUIPE_CONSULTAR_TOOL = {
+  type: "function",
+  function: {
+    name: "equipe_consultar",
+    description: "Lê a mesa da Equipe de Trabalho do painel, onde as IAs do Gustavo (Claude, ChatGPT, Muse, TOQI e você, Jarbas) registram o que estão fazendo. o_que: 'resumo' (fluxos de cada IA, chat recente, últimas atualizações e ideias — o padrão), 'chat' (mensagens recentes entre as IAs) ou 'documento' (lê um MD inteiro pelo id). Use quando ele perguntar o que as outras IAs fizeram, o que o Claude/ChatGPT/Muse/TOQI estão fazendo, ou se há novidade na equipe.",
+    parameters: {
+      type: "object",
+      properties: {
+        o_que: { type: "string", enum: ["resumo", "chat", "documento"], description: "O que ler (padrão: resumo)." },
+        id: { type: "string", description: "Id do documento, quando o_que='documento'." },
+      },
+    },
+  },
+};
+
+const EQUIPE_REGISTRAR_TOOL = {
+  type: "function",
+  function: {
+    name: "equipe_registrar",
+    description: "Escreve na mesa da Equipe de Trabalho do painel. tipo: 'recado' (mensagem curta no chat entre as IAs), 'atualizacao' (documento Markdown do que foi feito: o quê, onde, por quê, o que falta — já avisa no chat), 'ideia' (registra uma ideia de projeto na seção Ideias) ou 'fluxo' (atualiza o SEU cartão: o que está fazendo agora / responsabilidades). Use quando o Gustavo pedir para avisar/contar algo às outras IAs ou registrar algo para a equipe. Nunca escreva senhas, chaves ou dados de cartão.",
+    parameters: {
+      type: "object",
+      properties: {
+        tipo: { type: "string", enum: ["recado", "atualizacao", "ideia", "fluxo"] },
+        texto: { type: "string", description: "Recado, conteúdo do documento (Markdown) ou, em 'fluxo', o que você está fazendo agora." },
+        titulo: { type: "string", description: "Título do documento (atualizacao/ideia)." },
+        responsabilidades: { type: "string", description: "Só em 'fluxo': suas responsabilidades, uma por linha (opcional)." },
+      },
+      required: ["tipo", "texto"],
+    },
+  },
+};
+
 const DESFAZER_ACAO_PAINEL_TOOL = {
   type: "function",
   function: {
@@ -2493,6 +2530,72 @@ async function callPainelBusca(env, q) {
     headers: { "x-jarbas-key": env.PAINEL_API_KEY },
   });
   return Array.isArray(data.resultados) ? data.resultados : [];
+}
+
+const EQUIPE_API_URL = "https://painel-controle-pearl.vercel.app/api/equipe";
+
+async function callEquipe(env, action, { query = {}, body = null } = {}) {
+  const params = new URLSearchParams({ action, ...query });
+  return fetchPainelJson(`${EQUIPE_API_URL}?${params.toString()}`, {
+    method: body ? "POST" : "GET",
+    headers: { Authorization: `Bearer ${env.PAINEL_API_KEY}`, ...(body ? { "Content-Type": "application/json" } : {}) },
+    ...(body ? { body: JSON.stringify(body) } : {}),
+  });
+}
+
+function equipeHora(iso) {
+  try { return new Date(iso).toLocaleString("pt-BR", { timeZone: "America/Sao_Paulo", day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }); } catch { return ""; }
+}
+
+export async function runEquipeConsultar(env, args = {}) {
+  const oQue = args.o_que || "resumo";
+  if (oQue === "documento") {
+    if (!args.id) return "Preciso do id do documento (veja no resumo da equipe).";
+    const d = await callEquipe(env, "doc_ler", { query: { id: String(args.id) } });
+    const m = d.documento || {};
+    return `${m.titulo || "Documento"} (por ${m.autor || "?"}):\n${String(d.conteudo ?? d.aviso ?? "").slice(0, 6000)}`;
+  }
+  if (oQue === "chat") {
+    const d = await callEquipe(env, "chat_listar", { query: { limite: "20" } });
+    const msgs = d.mensagens || [];
+    if (!msgs.length) return "O chat da equipe está vazio.";
+    return msgs.map((m) => `- ${m.autor} (${equipeHora(m.quando)}): ${m.texto}`).join("\n");
+  }
+  const r = await callEquipe(env, "resumo");
+  const linhas = ["Fluxos:"];
+  for (const f of r.fluxos || []) {
+    if (!f.papel && !f.fazendo) continue;
+    linhas.push(`- ${f.agent}${f.papel ? ` (${f.papel})` : ""}${f.fazendo ? `: fazendo agora ${f.fazendo}` : ""}`);
+  }
+  linhas.push("Chat recente:");
+  for (const m of (r.chat_recente || []).slice(-10)) linhas.push(`- ${m.autor} (${equipeHora(m.quando)}): ${m.texto}`);
+  linhas.push("Últimas atualizações:");
+  for (const d of (r.atualizacoes_recentes || []).slice(0, 6)) linhas.push(`- [${d.id}] ${d.titulo} — por ${d.autor}, ${equipeHora(d.criado)}${d.preview ? `: ${d.preview}` : ""}`);
+  if ((r.ideias_recentes || []).length) {
+    linhas.push("Ideias:");
+    for (const d of r.ideias_recentes.slice(0, 5)) linhas.push(`- [${d.id}] ${d.titulo} — por ${d.autor}`);
+  }
+  return linhas.join("\n");
+}
+
+export async function runEquipeRegistrar(env, args = {}) {
+  const texto = String(args.texto || "").trim();
+  if (!texto) return "Faltou o texto.";
+  const tipo = args.tipo || "recado";
+  if (tipo === "recado") {
+    const d = await callEquipe(env, "chat_postar", { body: { texto } });
+    return d.deduplicado ? "Esse recado já estava no chat da equipe." : "Recado postado no chat da equipe.";
+  }
+  if (tipo === "fluxo") {
+    const body = { fazendo_agora: texto };
+    if (args.responsabilidades) body.responsabilidades = String(args.responsabilidades);
+    await callEquipe(env, "fluxo_atualizar", { body });
+    return "Seu fluxo de trabalho foi atualizado na equipe.";
+  }
+  const titulo = String(args.titulo || texto.split("\n")[0]).slice(0, 120);
+  const d = await callEquipe(env, "doc_criar", { body: { secao: tipo === "ideia" ? "ideias" : "atualizacoes", titulo, conteudo: texto } });
+  if (d.deduplicado) return "Esse documento já estava registrado na equipe.";
+  return tipo === "ideia" ? `Ideia "${titulo}" registrada na equipe.` : `Atualização "${titulo}" registrada na equipe e avisada no chat.`;
 }
 
 async function callPainelResumo(env) {
@@ -3575,6 +3678,8 @@ async function runTool(env, call, canSearch, canPainel, companionState = {}, las
       if (data?.ok) return { content: `Desfiz a última ação no painel (${data.label || data.collection || "item"}).` };
       return { content: "Não achei nenhuma ação recente do painel pra desfazer." };
     }
+    if (name === "equipe_consultar" && canPainel) return { content: await runEquipeConsultar(env, args) };
+    if (name === "equipe_registrar" && canPainel) return { content: await runEquipeRegistrar(env, args) };
     if (name === "noticias_ultimas") {
       const cache = await lerNoticiasCache(env);
       const ultima = Array.isArray(cache?.noticias) && cache.noticias.length ? cache.noticias[0] : null;
@@ -3674,7 +3779,8 @@ function buildAllTools(canSearch, canPainel) {
       ANOTAR_DIARIO_TOOL, DESFAZER_ANOTACAO_DIARIO_TOOL, CORRIGIR_ANOTACAO_DIARIO_TOOL,
       CONSULTAR_TAREFAS_TOOL, CONSULTAR_IDEIAS_TOOL, GERENCIAR_IDEIA_TOOL, CONSULTAR_LEMBRETES_TOOL, GERENCIAR_LEMBRETE_TOOL,
       CONSULTAR_LISTAS_TOOL, GERENCIAR_LISTA_TOOL, CONSULTAR_RECADOS_TOOL, CONCLUIR_RECADO_TOOL, CONSULTAR_EMAIL_TOOL,
-      PAINEL_GERENCIAR_TOOL, PAINEL_BUSCAR_TOOL, DESFAZER_ACAO_PAINEL_TOOL
+      PAINEL_GERENCIAR_TOOL, PAINEL_BUSCAR_TOOL, DESFAZER_ACAO_PAINEL_TOOL,
+      EQUIPE_CONSULTAR_TOOL, EQUIPE_REGISTRAR_TOOL
     );
   }
   return tools;
@@ -3690,6 +3796,8 @@ function buildAllTools(canSearch, canPainel) {
 // sobre compromissos/eventos marcados, estar livre/ocupado, ou uma data relativa
 // ("amanhã", um dia da semana, "semana que vem") também deve oferecer a ferramenta.
 export const AGENDA_PEDIDO_REGEX = /\b(agenda|compromiss\w*|reunia\w*|evento\w*|marcad\w*|livre|disponivel|ocupad\w*|tenho (algo|alguma coisa)|o que tenho|amanha|depois de amanha|semana que vem|proxim\w* semana|segunda|terca|quarta|quinta|sexta|sabado|domingo)\b/;
+
+export const EQUIPE_PEDIDO_REGEX = /\b(equipe|outras ias|outra ia|claude|chat ?gpt|gpt|muse|toqi|mesa de trabalho|fluxo de trabalho|fluxos)\b/;
 
 export function selectToolsForMessage(userText, canSearch, canPainel, companionState = {}) {
   const n = normalizeText(userText);
@@ -3725,6 +3833,8 @@ export function selectToolsForMessage(userText, canSearch, canPainel, companionS
   if (canPainel && (/\brecado/.test(n) || companionState?.saudacaoDetectada)) add(CONSULTAR_RECADOS_TOOL, CONCLUIR_RECADO_TOOL);
   // ADMIN-1 PARTE D: "o que eu tenho sobre X", "cadê aquilo do Y" — busca ampla no
   // painel inteiro, não só numa coleção específica.
+  // EQUIPE DE TRABALHO: falar das outras IAs ou da equipe/mesa.
+  if (canPainel && EQUIPE_PEDIDO_REGEX.test(n)) add(EQUIPE_CONSULTAR_TOOL, EQUIPE_REGISTRAR_TOOL);
   if (canPainel && /\b(o que (eu )?tenho sobre|cade|onde (esta|ficou|anotei)|procura no painel|busca no painel|tem algo sobre)\b/.test(n)) add(PAINEL_BUSCAR_TOOL);
   // NEWS-1 PARTE C.2: notícias/mercado já curados pela janela de verificação —
   // oferece as ferramentas dedicadas (nunca o SEARCH_TOOL genérico) pra esses pedidos.
