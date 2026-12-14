@@ -6967,6 +6967,18 @@ export default {
       if (!env.SYNC_KEY || body.key !== env.SYNC_KEY) return json({ error: "unauthorized" }, 401);
       if (!env.COMPANION_KV) return json({ briefing: null });
       try {
+        // Stand-by: mem.config.briefingAtivo === false já impedia o cron de GERAR um
+        // briefing novo (deveDispararBriefing) e a conversa de CONTAR o dia na saudação
+        // (prepareCompanionTurn) — mas um briefing gerado ANTES de desligar o
+        // interruptor ficava guardado como "não lido" e o app reabre/retoma o foco
+        // chamando exatamente esta ação (checkBriefingOnOpen), então continuava sendo
+        // falado em toda atualização de tela até alguém marcar como lido. Agora esta
+        // ação também respeita o interruptor: desligado, nunca devolve um briefing
+        // pendente, mesmo que um antigo ainda esteja guardado como não lido.
+        if (env.PAINEL_API_KEY) {
+          const config = await loadJarbasConfigCached(env);
+          if (config?.briefingAtivo === false) return json({ briefing: null });
+        }
         const ultimo = await readBriefingUltimo(env);
         return json({ briefing: ultimo && !ultimo.lido ? ultimo : null });
       } catch (err) {

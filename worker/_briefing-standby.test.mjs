@@ -72,4 +72,42 @@ console.log("saudação com briefing em stand-by (briefingAtivo:false): nunca co
 }
 console.log("saudação com briefing explicitamente ativo: comportamento preservado: OK");
 
+// ---------- mode: briefing_get (checkBriefingOnOpen, chamado toda vez que o app
+// abre/retoma o foco) — um briefing já gerado ANTES de desligar o interruptor
+// ficava guardado como "não lido" e seguia sendo falado em toda atualização de
+// tela, mesmo com briefingAtivo:false, até alguém marcar como lido. ----------
+async function rodarBriefingGet({ briefingAtivo }) {
+  const kv = makeMockKv();
+  await kv.put("briefing:ultimo", JSON.stringify({ title: "Resumo do dia", fala: "Bom dia!", body: "Resumo", card: null, criadoEm: new Date().toISOString(), lido: false }));
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes("action=jarbas_memory")) {
+      return { ok: true, json: async () => ({ data: { config: briefingAtivo === undefined ? {} : { briefingAtivo } } }) };
+    }
+    return { ok: true, json: async () => ({}) };
+  };
+  try {
+    const env = { SYNC_KEY: "segredo", PAINEL_API_KEY: "chave-painel", COMPANION_KV: kv };
+    const req = { method: "POST", json: async () => ({ mode: "briefing_get", key: "segredo" }) };
+    const resp = await worker.fetch(req, env, fakeCtx());
+    assert.equal(resp.status, 200);
+    return await resp.json();
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+}
+
+{
+  const body = await rodarBriefingGet({ briefingAtivo: undefined });
+  assert.ok(body.briefing, "briefingAtivo padrão (ativo) -> devolve o briefing não lido, como sempre");
+}
+console.log("mode briefing_get com briefing ativo (padrão): devolve o briefing pendente, comportamento preservado: OK");
+
+{
+  const body = await rodarBriefingGet({ briefingAtivo: false });
+  assert.equal(body.briefing, null, "briefingAtivo:false -> NUNCA devolve o briefing, mesmo um antigo ainda guardado como não lido (é o caso real reportado: 'segue aparecendo quando atualizo a tela')");
+}
+console.log("mode briefing_get com briefing em stand-by: nunca devolve um briefing antigo não lido: OK");
+
 console.log("_briefing-standby.test.mjs: todos os testes passaram");
