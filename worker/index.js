@@ -6542,21 +6542,38 @@ async function prepareCompanionTurn(env, ctx, trimmed, companionState) {
   let resumoDadosDoDia = "";
   let gatheredParaBriefing = null;
   if (saudacaoDetectada) {
-    try {
-      const statusBriefing = await lerBriefingStatusHoje(env, hojeISOServidor);
-      briefingPendente = !statusBriefing.lidoHoje;
-      briefingJaExistiaHoje = statusBriefing.feitoHoje;
-    } catch (err) { console.error("briefing_status_check_failed:", String(err?.message || err)); }
-    if (briefingPendente && env.PAINEL_API_KEY) {
+    // Stand-by: mem.config.briefingAtivo === false (mesmo interruptor da tela
+    // "Rotina e avisos" no painel) já parava o envio automático pelo cron
+    // (deveDispararBriefing) — mas até aqui o resumo do dia continuava saindo
+    // sozinho, falado, em QUALQUER "bom dia"/"boa tarde", porque esse caminho
+    // (saudação na conversa) nunca checava a config. Agora os dois caminhos
+    // respeitam o MESMO interruptor — desligado, "bom dia" vira só uma
+    // saudação normal, sem o resumo do dia embutido. Nenhum código removido,
+    // só a gente passa a perguntar antes de fazer.
+    let briefingConfigAtivo = true;
+    if (env.PAINEL_API_KEY) {
       try {
-        gatheredParaBriefing = await gatherDayData(env, { items: companionState?.items, hojeISO: hojeISOServidor });
-        const temAlgo = parseAgendaTexto(gatheredParaBriefing.agendaTexto).length > 0
-          || filtrarTarefasPorColunas(gatheredParaBriefing.tarefasItens).length > 0
-          || (gatheredParaBriefing.contasTextos || []).length > 0
-          || (gatheredParaBriefing.pendenciasTextos || []).length > 0;
-        dadosBriefingVazios = !temAlgo;
-        if (temAlgo) resumoDadosDoDia = montarResumoDadosParaFala(gatheredParaBriefing);
-      } catch (err) { console.error("briefing_gather_failed:", String(err?.message || err)); }
+        const config = await loadJarbasConfigCached(env);
+        briefingConfigAtivo = config?.briefingAtivo !== false;
+      } catch (err) { console.error("briefing_config_check_failed:", String(err?.message || err)); }
+    }
+    if (briefingConfigAtivo) {
+      try {
+        const statusBriefing = await lerBriefingStatusHoje(env, hojeISOServidor);
+        briefingPendente = !statusBriefing.lidoHoje;
+        briefingJaExistiaHoje = statusBriefing.feitoHoje;
+      } catch (err) { console.error("briefing_status_check_failed:", String(err?.message || err)); }
+      if (briefingPendente && env.PAINEL_API_KEY) {
+        try {
+          gatheredParaBriefing = await gatherDayData(env, { items: companionState?.items, hojeISO: hojeISOServidor });
+          const temAlgo = parseAgendaTexto(gatheredParaBriefing.agendaTexto).length > 0
+            || filtrarTarefasPorColunas(gatheredParaBriefing.tarefasItens).length > 0
+            || (gatheredParaBriefing.contasTextos || []).length > 0
+            || (gatheredParaBriefing.pendenciasTextos || []).length > 0;
+          dadosBriefingVazios = !temAlgo;
+          if (temAlgo) resumoDadosDoDia = montarResumoDadosParaFala(gatheredParaBriefing);
+        } catch (err) { console.error("briefing_gather_failed:", String(err?.message || err)); }
+      }
     }
   }
   const estadoConversaLine = montarEstadoConversaLine({ hour: horaAtual, saudacaoDetectada, briefingPendente, dadosBriefingVazios, resumoRecente, resumoDadosDoDia });
