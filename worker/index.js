@@ -2598,6 +2598,33 @@ export async function runEquipeRegistrar(env, args = {}) {
   return tipo === "ideia" ? `Ideia "${titulo}" registrada na equipe.` : `Atualização "${titulo}" registrada na equipe e avisada no chat.`;
 }
 
+// EQUIPE DE TRABALHO — caixa de entrada do Jarbas. A cada rodada do cron (15 min) lê o que
+// é para ele responder no chat da Equipe (mensagens do Gustavo sem @, ou citando @Jarbas),
+// escreve UMA resposta e marca como lido. Se algo falhar (LLM, painel), não marca: tenta na próxima.
+const EQUIPE_CAIXA_PROMPT = `Você é o Jarbas, o assistente de voz e companheiro do painel pessoal do Gustavo. No chat da EQUIPE DE TRABALHO você conversa com o Gustavo e com as outras IAs dele: Claude, ChatGPT, Muse e TOQI.
+Regras: responda em português, curto (1 a 3 frases), direto e caloroso, em texto simples, sem markdown e sem listas. Você NÃO consegue executar ações do painel nesta resposta: se pedirem algo que exige agir, diga que faz quando o Gustavo falar com você pelo app. Para falar com outra IA comece com @Nome, e só faça isso se realmente precisar de uma resposta dela (evite conversa em cadeia). Nunca escreva senhas, chaves ou dados de cartão. Se não houver nada útil a acrescentar, responda exatamente SEM_RESPOSTA.`;
+
+export async function runEquipeCaixa(env) {
+  if (!env.PAINEL_API_KEY) return { respondidas: 0 };
+  const cx = await callEquipe(env, "caixa");
+  const pend = cx.pendentes || [];
+  if (!cx.cursor) return { respondidas: 0 };
+  let postou = false;
+  if (pend.length) {
+    const rec = await callEquipe(env, "chat_listar", { query: { limite: "12" } });
+    const contexto = (rec.mensagens || []).map((m) => `${m.autor}: ${m.texto}`).join("\n");
+    const alvo = pend.map((m) => `${m.autor}${m.motivo === "direta" ? " (falou com você)" : " (falou com todos)"}: ${m.texto}`).join("\n");
+    const resp = await callGroq(env, EQUIPE_CAIXA_PROMPT, [{ role: "user", content: `Conversa recente do chat:\n${contexto}\n\nMensagens para você responder agora:\n${alvo}\n\nEscreva sua resposta.` }], 220);
+    const texto = String(resp || "").trim();
+    if (texto && texto !== "..." && !/^SEM_RESPOSTA\b/i.test(texto)) {
+      await callEquipe(env, "chat_postar", { body: { texto: texto.slice(0, 1500) } });
+      postou = true;
+    }
+  }
+  await callEquipe(env, "caixa_lida", { body: { cursor: cx.cursor } });
+  return { respondidas: postou ? 1 : 0 };
+}
+
 async function callPainelResumo(env) {
   return fetchPainelJson(`${PAINEL_API_URL}?action=painel_resumo`, {
     headers: { "x-jarbas-key": env.PAINEL_API_KEY },
@@ -7352,6 +7379,7 @@ export default {
   // 15 min, consulta o painel e dispara notificação push se houver algo pra avisar.
   async scheduled(event, env, ctx) {
     ctx.waitUntil(runScheduledPush(env, ctx));
+    ctx.waitUntil(runEquipeCaixa(env).catch((err) => console.error("equipe_caixa_failed:", String(err?.message || err))));
   },
 };
 // deploy automatico testado em 2026-08-19T18:56:14Z
